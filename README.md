@@ -85,3 +85,86 @@
 7. Код Apache Spark трансформации данных из снежинки/звезды в отчеты в Neo4j.
 8. Код Apache Spark трансформации данных из снежинки/звезды в отчеты в MongoDB.
 9. Код Apache Spark трансформации данных из снежинки/звезды в отчеты в Valkey.
+
+---
+
+## Решение
+
+Обязательная часть: PostgreSQL → Apache Spark 3.5.5 → звезда в PostgreSQL → Spark SQL →
+**шесть отдельных таблиц ClickHouse 24.8**. PostgreSQL 16. Cassandra, Neo4j, MongoDB и Valkey —
+необязательные расширения задания и в этот стенд не входят.
+
+### Запуск
+
+Нужен Docker с Compose v2 и около 4 ГБ свободной памяти. Java/Python на хосте не нужны.
+Все команды выполняются из этой папки. Первый запуск скачивает образы и PostgreSQL JDBC-драйвер.
+
+```bash
+make run    # поднимает БД, собирает образ и выполняет spark-submit
+make check  # независимая сверка всех полей каждой витрины с PostgreSQL
+make down   # остановка с сохранением томов
+```
+
+`make run` можно повторять: звезда полностью перезагружается, витрины заменяются после расчёта.
+Не запускайте две ETL-джобы одновременно. Для полного удаления данных только этой лабораторной:
+`docker compose down -v`; следующий `make run` загрузит CSV заново.
+
+Подключения с хоста: PostgreSQL `localhost:5433`, БД/логин/пароль `lab`;
+ClickHouse HTTP `localhost:8123`, БД `analytics`, логин/пароль `lab`.
+Порты привязаны к localhost. Эти пароли предназначены для локального учебного стенда.
+
+### Данные и модель
+
+10 CSV автоматически загружаются PostgreSQL через COPY в `public.mock_data`: ровно 10 000 строк.
+`source_id` — сквозной суррогатный ключ; исходный `id` 1…1000 повторяется в каждом файле.
+Покупатели, продавцы, магазины и поставщики уникальны по email в этом наборе.
+Измерения `dwh.dim_customer`, `dim_seller`, `dim_product`, `dim_store`, `dim_supplier`
+хранят снимок атрибутов строки источника и используют `source_id` как ключ.
+`dim_date` хранит уникальные даты. `fact_sales`: одна строка = одна исходная продажа;
+PK `sale_id`, шесть FK, меры `sale_quantity` и `sale_total_price`.
+
+Название продукта в синтетическом наборе имеет всего три значения, а остальные атрибуты различаются.
+Поэтому `dim_product` хранит снимки, а продуктовые отчёты агрегируют по `(product_name, product_category)`.
+Сумму продаж берём из `sale_total_price`: она в этих синтетических данных не равна цене × количеству.
+Пробелы в текстах очищаются. Пустые почтовые индексы и штаты сохраняются как NULL.
+
+### Шесть витрин
+
+SQL расчётов лежит в `sql/reports/`; выполняет его **Spark**, читая уже сохранённую звезду через JDBC.
+`clickhouse-connect` только передаёт готовые строки в ClickHouse пакетами по 1000.
+
+| Таблица analytics | Показатели |
+|---|---|
+| report_products | продажи, количество, выручка, рейтинг и отзывы по продуктам; выручка категории; sales_rank |
+| report_customers | выручка, средний чек, число клиентов в стране, revenue_rank |
+| report_time | месячная и годовая выручка, средний заказ, предыдущий месяц, абсолютное и процентное изменение |
+| report_stores | выручка, средний чек, продажи по городу/стране, revenue_rank |
+| report_suppliers | выручка, средняя цена товара, выручка страны, revenue_rank |
+| report_quality | средний/min/max рейтинг, отзывы, корреляция рейтинга и количества проданных единиц, три ранга |
+
+Корреляция в `report_quality` считается по снимкам продаж внутри группы продукта и категории.
+Отзывов у снимков разные значения; в отчёте приведена их сумма, а не число уникальных авторов.
+Все 12 месяцев представлены; `previous_month_revenue` первого месяца — NULL.
+Годовая выручка и выручка категории повторяются в строках группы: повторно суммировать их нельзя.
+
+Примеры проверки средствами ClickHouse:
+
+```bash
+docker compose exec clickhouse clickhouse-client --user lab --password lab --query \
+  'SELECT * FROM analytics.report_products WHERE sales_rank <= 10 ORDER BY sales_rank'
+docker compose exec clickhouse clickhouse-client --user lab --password lab --query \
+  'SELECT * FROM analytics.report_stores WHERE revenue_rank <= 5 ORDER BY revenue_rank'
+docker compose exec clickhouse clickhouse-client --user lab --password lab --query \
+  'SELECT year, month, revenue, revenue_change_pct FROM analytics.report_time ORDER BY year, month'
+```
+
+### Проверки и устройство
+
+`sql/star.sql` — DDL и представление для обратного соединения измерений;
+`jobs/etl.py` — преобразования и запись; `scripts/check.py` — проверка независимо от Spark.
+Проверяется 10 000 фактов, 54 623 единицы, выручка 2 529 852.12, восстановление исходных строк,
+ключи и отсутствие дублей витрин; затем **каждое поле каждой строки всех шести витрин**
+сравнивается с отдельным расчётом в PostgreSQL (допуск для дробных значений 0.000001).
+FK PostgreSQL дополнительно запрещают потерянные ссылки.
+
+Документация API: [Spark JDBC](https://spark.apache.org/docs/3.5.5/sql-data-sources-jdbc.html).
